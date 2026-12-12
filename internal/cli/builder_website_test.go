@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +37,28 @@ func TestWebsiteRoutes(t *testing.T) {
 	}
 }
 
+// The site embeds copies of docs/*.md because go:embed cannot leave its module.
+func TestWebsiteGuidesMatchDocs(t *testing.T) {
+	root := detectGoXRepoRoot()
+	docs, err := filepath.Glob(filepath.Join(root, "docs", "*.md"))
+	if err != nil || len(docs) == 0 {
+		t.Fatalf("no docs found: %v", err)
+	}
+	for _, doc := range docs {
+		want, err := os.ReadFile(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := filepath.Base(doc)
+		got, err := os.ReadFile(filepath.Join(root, "website", "core", "guides", "content", name))
+		if err != nil || normalizeEOL(got) != normalizeEOL(want) {
+			t.Errorf("website guide is out of date, run: cp docs/%s website/core/guides/content/", name)
+		}
+	}
+}
+
+func normalizeEOL(b []byte) string { return strings.ReplaceAll(string(b), "\r\n", "\n") }
+
 const websiteRoutesTest = `package main
 
 import (
@@ -62,40 +85,25 @@ func TestRoutes(t *testing.T) {
 		head     []string
 		notHead  []string
 	}{
-		{
-			"/",
-			http.StatusOK,
-			[]string{"Read the Docs"},
-			[]string{
-				"<meta property=\"og:title\" content=\"GoVex - Go-First Full-Stack Web UI Framework\" />",
-				"<link rel=\"canonical\" href=\"https://govex-website.onrender.com/\" />",
-				"<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\" />",
-			},
-			nil,
-		},
-		{
-			"/docs/getting-started",
-			http.StatusOK,
-			[]string{"<title>Docs: getting-started | GoVex</title>", "Getting Started"},
-			[]string{
-				"<meta property=\"og:title\" content=\"Getting Started | GoVex Docs\" />",
-				"<link rel=\"canonical\" href=\"https://govex-website.onrender.com/docs/getting-started\" />",
-				"<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\" />",
-			},
-			[]string{"content=\"GoVex - Go-First Full-Stack Web UI Framework\""},
-		},
-		{
-			"/examples",
-			http.StatusOK,
-			[]string{"<title>Examples | GoVex</title>", "Routing Tour"},
-			[]string{
-				"<meta property=\"og:title\" content=\"GoVex Examples &amp; Routing Tour\" />",
-				"<link rel=\"canonical\" href=\"https://govex-website.onrender.com/examples\" />",
-				"<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\" />",
-			},
-			[]string{"content=\"GoVex - Go-First Full-Stack Web UI Framework\""},
-		},
-		{"/does-not-exist", http.StatusNotFound, []string{"Page Not Found", "/does-not-exist"}, []string{"Page Not Found | GoVex"}, nil},
+		{"/", http.StatusOK, []string{"<title>GoVex, web apps written in Go</title>", "Write the whole web app in Go"}, []string{
+			"<meta property=\"og:title\" content=\"GoVex, web apps written in Go\" />",
+			"<link rel=\"canonical\" href=\"https://govex-website.onrender.com/\" />",
+			"<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\" />",
+		}, nil},
+		{"/docs", http.StatusOK, []string{"<title>Docs | GoVex</title>", "/docs/architecture"}, nil, nil},
+		{"/docs/getting-started", http.StatusOK, []string{"<title>Getting started | GoVex</title>", "go install"}, []string{
+			"<meta property=\"og:title\" content=\"Getting started | GoVex Docs\" />",
+			"<link rel=\"canonical\" href=\"https://govex-website.onrender.com/docs/getting-started\" />",
+		}, nil},
+		{"/docs/does-not-exist", http.StatusNotFound, []string{"This page fell off the wall", "/docs/does-not-exist"}, nil, []string{"Getting started | GoVex Docs"}},
+		{"/examples", http.StatusOK, []string{"<title>Examples | GoVex</title>", "/examples/minesweeper"}, []string{
+			"<meta property=\"og:title\" content=\"GoVex Examples &amp; Routing Tour\" />",
+			"<link rel=\"canonical\" href=\"https://govex-website.onrender.com/examples\" />",
+		}, nil},
+		{"/examples/undo-board", http.StatusOK, []string{"<title>Undo board | GoVex</title>", "UndoBoard.gox"}, nil, nil},
+		{"/does-not-exist", http.StatusNotFound, []string{"This page fell off the wall", "/does-not-exist"}, []string{
+			"<meta property=\"og:title\" content=\"Page not found | GoVex\" />",
+		}, nil},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			w := httptest.NewRecorder()
@@ -121,8 +129,8 @@ func TestRoutes(t *testing.T) {
 			}
 			if tc.status == http.StatusNotFound {
 				for _, link := range []string{
-					"<a[^>]* href=\"/\"[^>]*>\\s*Back to Home\\s*</a>",
-					"<a[^>]* href=\"/docs\"[^>]*>\\s*Browse Docs\\s*</a>",
+					"<a[^>]* href=\"/\"[^>]*>\\s*Go home\\s*</a>",
+					"<a[^>]* href=\"/docs\"[^>]*>\\s*Browse the guides\\s*</a>",
 				} {
 					if !regexp.MustCompile(link).MatchString(body) {
 						t.Errorf("404 page missing navigation matching %s", link)
