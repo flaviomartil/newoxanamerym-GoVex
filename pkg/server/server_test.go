@@ -127,7 +127,11 @@ func TestPendingAttributeContract(t *testing.T) {
 
 	recJS := httptest.NewRecorder()
 	app.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/_gox/client.js", nil))
-	js := recJS.Body.String()
+	// Normalize CRLF: on Windows a checkout with core.autocrlf converts the
+	// embedded client.js to CRLF, which would break the multi-line markers
+	// below. (.gitattributes pins eol=lf, but normalization keeps the test
+	// correct regardless of local checkout settings.)
+	js := strings.ReplaceAll(recJS.Body.String(), "\r\n", "\n")
 	for _, marker := range []string{
 		`const pendingEls = new Map()`,
 		`el.setAttribute("data-gox-pending", "1")`,
