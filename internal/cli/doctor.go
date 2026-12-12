@@ -32,7 +32,11 @@ func Doctor(projectDir string) int {
 		abs = projectDir
 	}
 
-	prevDir, _ := os.Getwd()
+	prevDir, err := os.Getwd()
+	if err != nil {
+		fmt.Printf("  [FAIL] project dir: cannot get working directory: %v\n", err)
+		return 1
+	}
 	if err := os.Chdir(abs); err != nil {
 		fmt.Printf("  [FAIL] project dir: cannot chdir to %s: %v\n", abs, err)
 		return 1
@@ -97,7 +101,7 @@ func checkGoVersion() checkResult {
 		return checkResult{status: statusWarn, label: fmt.Sprintf("go version: WARN - cannot parse %q (%s)", ver, verStr)}
 	}
 	if major < 1 || (major == 1 && minor < 22) {
-		return checkResult{status: statusWarn, label: fmt.Sprintf("go version: WARN - %s (minimum %s required; upgrade Go)", verStr, minGoVersion)}
+		return checkResult{status: statusFail, label: fmt.Sprintf("go version: FAIL - %s (minimum %s required; upgrade Go)", verStr, minGoVersion)}
 	}
 	return checkResult{status: statusOK, label: fmt.Sprintf("go version: %s", verStr)}
 }

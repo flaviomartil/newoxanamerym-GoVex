@@ -46,3 +46,35 @@ func TestDoctorNoGoModNoAppGox(t *testing.T) {
 		t.Fatalf("expected exit code 1 for project with neither go.mod nor _mod.gox, got %d", code)
 	}
 }
+
+func TestDoctorShortAppGox(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "_app.gox"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module testapp\n\ngo 1.22\n"), 0o644)
+
+	code := Doctor(dir)
+	if code == 0 {
+		t.Fatalf("expected exit code 1 for short _app.gox, got %d", code)
+	}
+}
+
+func TestDoctorMalformedGoMod(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "_app.gox"), []byte("mod app\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("not-a-module\n"), 0o644)
+
+	code := Doctor(dir)
+	if code == 0 {
+		t.Fatalf("expected exit code 1 for malformed go.mod, got %d", code)
+	}
+}
+
+func TestDoctorMissingGoModWithAppGox(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "_app.gox"), []byte("mod app\n"), 0o644)
+
+	code := Doctor(dir)
+	if code == 0 {
+		t.Fatalf("expected exit code 1 for missing go.mod/_mod.gox, got %d", code)
+	}
+}
