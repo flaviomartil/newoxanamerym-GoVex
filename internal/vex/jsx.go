@@ -201,7 +201,7 @@ func (c *compiler) emitChildComponent(w *bytes.Buffer, el *parser.ElementNode) e
 			allArgs = append(allArgs, propArgs...)
 		}
 		sigExpr := "goxrt.PropsSig(" + strings.Join(propArgs, ", ") + ")"
-		fmt.Fprintf(w, "\t\tif err := ctx.MountChild(%s, %s, func() goxrt.Component { return %s(%s) }).Render(w); err != nil { return err }\n",
+		fmt.Fprintf(w, "\t\tif err := ctx.RenderChild(w, %s, %s, func() goxrt.Component { return %s(%s) }); err != nil { return err }\n",
 			keyExpr, sigExpr, ctor, strings.Join(allArgs, ", "))
 		return nil
 	}
@@ -251,8 +251,12 @@ func (c *compiler) emitAttr(w *bytes.Buffer, attr parser.Attr) error {
 				}
 			}
 			varName := strings.TrimSpace(attr.Value)
-			c.boundFields[varName] = true
-			fmt.Fprintf(w, "\t\tif err := goxrt.WriteAttr(w, \"data-gox-bind\", %q); err != nil { return err }\n", varName)
+			if c.stateNames[varName] {
+				// Register the binder where the input is rendered, like event handlers, so a field hidden by
+				// @go(if ...) has no active binder and crafted binds/recover payloads cannot set it.
+				fmt.Fprintf(w, "\t\tctx.RegisterBinder(%q, %s)\n", varName, c.binderSetter(varName))
+			}
+			fmt.Fprintf(w, "\t\tif err := goxrt.WriteAttr(w, \"data-gox-bind\", ctx.BindKey(%q)); err != nil { return err }\n", varName)
 			if isLive {
 				fmt.Fprintf(w, "\t\tif err := goxrt.WriteAttr(w, \"data-gox-live\", %q); err != nil { return err }\n", strconv.Itoa(debounceMs))
 			}

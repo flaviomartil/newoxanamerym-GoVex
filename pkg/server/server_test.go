@@ -127,7 +127,11 @@ func TestPendingAttributeContract(t *testing.T) {
 
 	recJS := httptest.NewRecorder()
 	app.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/_gox/client.js", nil))
-	js := recJS.Body.String()
+	// Normalize CRLF: on Windows a checkout with core.autocrlf converts the
+	// embedded client.js to CRLF, which would break the multi-line markers
+	// below. (.gitattributes pins eol=lf, but normalization keeps the test
+	// correct regardless of local checkout settings.)
+	js := strings.ReplaceAll(recJS.Body.String(), "\r\n", "\n")
 	for _, marker := range []string{
 		`const pendingEls = new Map()`,
 		`el.setAttribute("data-gox-pending", "1")`,
@@ -461,6 +465,104 @@ func TestWebSocketReconnectRecoverPreservesBinds(t *testing.T) {
 	}
 }
 
+// hiddenBindTestComp renders its secret input (and registers that binder) only while show is
+// true, the way Vex code for `@go(if show) { <input bind={secret} /> }` does.
+type hiddenBindTestComp struct {
+	ctx    *goxrt.Context
+	show   bool
+	secret string
+	ticks  int
+}
+
+func (c *hiddenBindTestComp) Render(w io.Writer) error {
+	c.ctx.RegisterBinder("show", func(v string) { c.show = v == "true" })
+	c.ctx.RegisterHandler("tick", func(_ []any) { c.ticks++ })
+	if _, err := io.WriteString(w, `<div><input type="checkbox" data-gox-bind="show" />`); err != nil {
+		return err
+	}
+	if c.show {
+		c.ctx.RegisterBinder("secret", func(v string) { c.secret = v })
+		if _, err := fmt.Fprintf(w, `<input data-gox-bind="secret" value=%q />`, c.secret); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, `<p>show:%t|secret:%s|ticks:%d</p></div>`, c.show, c.secret, c.ticks)
+	return err
+}
+
+func TestWebSocketRejectsBindsForHiddenInputs(t *testing.T) {
+	app := New("HiddenBind", func(ctx *goxrt.Context) goxrt.Component {
+		return &hiddenBindTestComp{ctx: ctx}
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	expect := func(step, want string) {
+		t.Helper()
+		if msg := readTestWSMessage(t, br); !strings.Contains(msg.HTML, want) {
+			t.Fatalf("%s: expected %q, got %+v", step, want, msg)
+		}
+	}
+	expect("initial render", "show:false|secret:|ticks:0")
+
+	// Reveal the input, type into it, then hide it again.
+	sendTestWSMessage(t, conn, clientMessage{Type: "bind", Seq: 1, Binds: map[string]string{"show": "true"}})
+	expect("reveal", "show:true|secret:|ticks:0")
+	sendTestWSMessage(t, conn, clientMessage{Type: "bind", Seq: 2, Binds: map[string]string{"secret": "typed"}})
+	expect("type while visible", "show:true|secret:typed|ticks:0")
+	sendTestWSMessage(t, conn, clientMessage{Type: "bind", Seq: 3, Binds: map[string]string{"show": "false"}})
+	expect("hide", "show:false|secret:typed|ticks:0")
+
+	// Crafted payloads for the hidden input must not mutate it. A rejected bind renders the same
+	// HTML (no patch is sent), so each is followed by a tick event to observe the state.
+	for i, msg := range []clientMessage{
+		{Type: "bind", Seq: 4, Binds: map[string]string{"secret": "bind"}},
+		{Type: "recover", Binds: map[string]string{"secret": "recover"}},
+		{Type: "event", ID: "tick", Seq: 5, Binds: map[string]string{"secret": "event"}},
+	} {
+		sendTestWSMessage(t, conn, msg)
+		if msg.Type != "event" {
+			sendTestWSMessage(t, conn, clientMessage{Type: "event", ID: "tick"})
+		}
+		expect("crafted "+msg.Type, fmt.Sprintf("show:false|secret:typed|ticks:%d", i+1))
+	}
+}
+
+func TestWebSocketReconnectRecoverRestoresRevealedBinds(t *testing.T) {
+	app := New("HiddenBindRecover", func(ctx *goxrt.Context) goxrt.Component {
+		return &hiddenBindTestComp{ctx: ctx}
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	// The recovered checkbox reveals the secret input, so its recovered value is applied too.
+	conn, br := dialTestWSPath(t, ts.URL, "/_gox/ws?recover=1")
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendTestWSMessage(t, conn, clientMessage{
+		Type:  "recover",
+		Binds: map[string]string{"show": "true", "secret": "restored"},
+	})
+	if msg := readTestWSMessage(t, br); !strings.Contains(msg.HTML, "show:true|secret:restored|ticks:0") {
+		t.Fatalf("expected revealed bind to be recovered, got %+v", msg)
+	}
+
+	// A recovered value for an input that stays hidden is dropped.
+	conn2, br2 := dialTestWSPath(t, ts.URL, "/_gox/ws?recover=1")
+	defer conn2.Close()
+	_ = conn2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendTestWSMessage(t, conn2, clientMessage{
+		Type:  "recover",
+		Binds: map[string]string{"show": "false", "secret": "crafted"},
+	})
+	if msg := readTestWSMessage(t, br2); !strings.Contains(msg.HTML, "show:false|secret:|ticks:0") {
+		t.Fatalf("expected hidden bind to be dropped on recover, got %+v", msg)
+	}
+}
+
 func rawWSUpgradeRequest(t *testing.T, tsURL, origin string) (net.Conn, string) {
 	t.Helper()
 	host := strings.TrimPrefix(tsURL, "http://")
@@ -524,6 +626,110 @@ func TestWebSocketOriginCheckBlocksCSWSH(t *testing.T) {
 	if !strings.Contains(s4, "101") {
 		t.Fatalf("expected 101 Switching Protocols for custom CheckOrigin, got %q", s4)
 	}
+}
+
+func TestWebSocketAllowedOrigins(t *testing.T) {
+	app := New("Origins", func(ctx *goxrt.Context) goxrt.Component {
+		return &counterTestComp{ctx: ctx, count: 1, label: "Origins"}
+	})
+	app.AllowedOrigins = []string{"https://app.example.com", "http://localhost:3000/"}
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	tests := []struct {
+		name   string
+		origin string
+		want   string
+	}{
+		{"allowlisted origin", "https://app.example.com", "101"},
+		{"normalized allowlist entry", "https://APP.EXAMPLE.COM/", "101"},
+		{"second allowlist entry", "http://localhost:3000", "101"},
+		{"cross origin rejected", "https://evil.example", "403"},
+		{"same origin not allowlisted", ts.URL, "403"},
+		{"missing origin rejected", "", "403"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, status := rawWSUpgradeRequest(t, ts.URL, tt.origin)
+			conn.Close()
+			if !strings.Contains(status, tt.want) {
+				t.Fatalf("Origin %q: status = %q, want %s", tt.origin, status, tt.want)
+			}
+		})
+	}
+}
+
+func readWSClose(t *testing.T, conn net.Conn, br *bufio.Reader, want uint16) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		f, err := readWSTestFrame(br)
+		if err != nil {
+			t.Fatalf("read close frame: %v", err)
+		}
+		if f.opcode != 0x8 {
+			continue
+		}
+		if len(f.payload) < 2 || binary.BigEndian.Uint16(f.payload[:2]) != want {
+			t.Fatalf("close frame = %+v, want status %d", f, want)
+		}
+		return
+	}
+}
+
+func waitWSClosed(t *testing.T, app *App, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for app.ActiveSessions() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := app.ActiveSessions(); got != 0 {
+		t.Fatalf("WebSocket session still active after disconnect (ActiveSessions() = %d)", got)
+	}
+}
+
+func TestWebSocketPerConnectionRateLimit(t *testing.T) {
+	app := New("Rate", func(ctx *goxrt.Context) goxrt.Component {
+		return &counterTestComp{ctx: ctx, count: 1, label: "Rate"}
+	})
+	app.MaxEventRate = 5
+	app.EventBurst = 5
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = readTestWSMessage(t, br)
+
+	for i := 0; i < 30; i++ {
+		data, _ := json.Marshal(clientMessage{Type: "event", ID: "inc"})
+		if _, err := conn.Write(wsTestClientFrame(true, 0x1, data)); err != nil {
+			break
+		}
+	}
+
+	readWSClose(t, conn, br, 1008)
+	waitWSClosed(t, app, 3*time.Second)
+}
+
+func TestWebSocketMaxMessageBytesDisconnect(t *testing.T) {
+	app := New("Size", func(ctx *goxrt.Context) goxrt.Component {
+		return &counterTestComp{ctx: ctx, count: 1, label: "Size"}
+	})
+	app.MaxMessageBytes = 256
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = readTestWSMessage(t, br)
+
+	frame := wsTestClientFrame(true, 0x1, bytes.Repeat([]byte{'x'}, app.MaxMessageBytes+1))
+	if _, err := conn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	readWSClose(t, conn, br, 1009)
+	waitWSClosed(t, app, 3*time.Second)
 }
 
 type authTestKey struct{}
@@ -676,6 +882,84 @@ func TestRouterSSRStaticAndWSNavigation(t *testing.T) {
 	}
 }
 
+func TestPerRouteHeadMetadataSSRAndSPA(t *testing.T) {
+	tree := goxrouter.NewTree()
+	_ = tree.Add("/", func(_ *goxrt.Context, nav *goxrouter.Nav, _ goxrouter.Params) (goxrt.Component, bool) {
+		nav.SetTitle("Home")
+		nav.SetMeta("description", "home description")
+		nav.SetProperty("og:title", "Home OG")
+		nav.SetCanonical("https://example.com/")
+		return &staticTextComp{html: "<p>home</p>"}, true
+	})
+	_ = tree.Add("/docs/{slug}", func(_ *goxrt.Context, nav *goxrouter.Nav, p goxrouter.Params) (goxrt.Component, bool) {
+		nav.SetTitle("Docs " + p["slug"])
+		nav.SetMeta("description", "docs "+p["slug"])
+		nav.SetProperty("og:title", "Docs "+p["slug"]+" OG")
+		nav.SetCanonical("https://example.com/docs/" + p["slug"])
+		return &staticTextComp{html: "<p>docs:" + p["slug"] + "</p>"}, true
+	})
+
+	app := NewWithRouter("Example", tree)
+	app.HeadHTML = `<meta name="description" content="shared description" />
+<meta property="og:title" content="Shared OG" />
+<link rel="icon" href="/favicon.svg" />
+<link rel="canonical" href="https://example.com/" />`
+
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/docs/getting-started", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`<title>Docs getting-started</title>`,
+		`<meta name="description" content="docs getting-started" />`,
+		`<meta property="og:title" content="Docs getting-started OG" />`,
+		`<link rel="canonical" href="https://example.com/docs/getting-started" />`,
+		`<link rel="icon" href="/favicon.svg" />`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("SSR missing %q in:\n%s", want, body)
+		}
+	}
+	for _, unwanted := range []string{"shared description", "Shared OG"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("SSR still contains overridden shared tag %q in:\n%s", unwanted, body)
+		}
+	}
+
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	initMsg := readTestWSMessage(t, br)
+	if initMsg.Head == nil || !strings.Contains(*initMsg.Head, "Home OG") {
+		t.Fatalf("initial WS patch head = %v, want Home OG", initMsg.Head)
+	}
+
+	sendTestWSMessage(t, conn, clientMessage{Type: "navigate", Path: "/docs/guide"})
+	navMsg := readTestWSMessage(t, br)
+	if navMsg.Head == nil {
+		t.Fatalf("WS navigate patch missing head: %+v", navMsg)
+	}
+	for _, want := range []string{
+		`<meta property="og:title" content="Docs guide OG" />`,
+		`<link rel="canonical" href="https://example.com/docs/guide" />`,
+		`<link rel="icon" href="/favicon.svg" />`,
+	} {
+		if !strings.Contains(*navMsg.Head, want) {
+			t.Fatalf("WS head missing %q in %q", want, *navMsg.Head)
+		}
+	}
+	for _, unwanted := range []string{"Home OG", "shared description"} {
+		if strings.Contains(*navMsg.Head, unwanted) {
+			t.Fatalf("WS head still contains %q in %q", unwanted, *navMsg.Head)
+		}
+	}
+}
+
 func TestRouterSmoothPageTransitions(t *testing.T) {
 	tree := goxrouter.NewTree()
 	_ = tree.Add("/", func(ctx *goxrt.Context, nav *goxrouter.Nav, _ goxrouter.Params) (goxrt.Component, bool) {
@@ -816,8 +1100,8 @@ func TestSPANavigationAccessibility(t *testing.T) {
 		`root.querySelector("main") || root.querySelector("h1") || root`,
 		`if (!target.hasAttribute("tabindex") && !isNaturallyFocusable(target)) {`,
 		`target.setAttribute("tabindex", "-1");`,
-		"target.focus();",
-		`suppressNextRouteFocus = link.hasAttribute("data-gox-no-focus") && cur !== href;`,
+		"target.focus({ preventScroll: true });",
+		`suppressNextRouteFocus = link.hasAttribute("data-gox-no-focus");`,
 		"if (suppressNextRouteFocus) {",
 	} {
 		if !strings.Contains(js, marker) {
@@ -1008,6 +1292,288 @@ func TestWebSocketMaxSessionsLimit(t *testing.T) {
 	}
 	if got := app.ActiveSessions(); got != 0 {
 		t.Fatalf("ActiveSessions() after disconnect = %d, want 0", got)
+	}
+}
+
+// asyncLoadTestComp renders state that is changed both by event handlers and
+// by background goroutines through ctx.Update. The "slow" handler stays on the
+// session worker until release is closed.
+type asyncLoadTestComp struct {
+	ctx     *goxrt.Context
+	status  string
+	count   int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *asyncLoadTestComp) Render(w io.Writer) error {
+	c.ctx.RegisterHandler("slow", func(_ []any) {
+		close(c.entered)
+		c.count++
+		<-c.release
+	})
+	_, err := fmt.Fprintf(w, `<div><p>%s</p><span>count:%d</span><button data-gox-on-click="slow">+1</button></div>`, c.status, c.count)
+	return err
+}
+
+func TestWebSocketBackgroundUpdatePushesPatch(t *testing.T) {
+	compCh := make(chan *asyncLoadTestComp, 1)
+	app := New("Test", func(ctx *goxrt.Context) goxrt.Component {
+		c := &asyncLoadTestComp{ctx: ctx, status: "loading", entered: make(chan struct{}), release: make(chan struct{})}
+		compCh <- c
+		return c
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	comp := <-compCh
+	if initMsg := readTestWSMessage(t, br); !strings.Contains(initMsg.HTML, "<p>loading</p>") {
+		t.Fatalf("unexpected initial HTML: %s", initMsg.HTML)
+	}
+
+	// A background "data load" publishes its result through ctx.Update.
+	loaded := make(chan bool, 1)
+	go func() {
+		loaded <- comp.ctx.Update(func() { comp.status = "loaded" })
+	}()
+	if msg := readTestWSMessage(t, br); msg.Type != "patch" || !strings.Contains(msg.HTML, "<p>loaded</p>") {
+		t.Fatalf("expected a patch with the background state, got type=%q html=%s", msg.Type, msg.HTML)
+	}
+	if !<-loaded {
+		t.Fatal("Update on a live session returned false")
+	}
+
+	// While an event handler is still running on the session worker, a
+	// background Update must wait for it instead of writing count concurrently
+	// (a concurrent write is reported by go test -race).
+	sendTestWSMessage(t, conn, clientMessage{Type: "event", ID: "slow"})
+	select {
+	case <-comp.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow handler did not start")
+	}
+	if !comp.ctx.Update(func() { comp.count += 10 }) {
+		t.Fatal("Update on a live session returned false")
+	}
+	close(comp.release)
+
+	var lastHTML string
+	for i := 0; i < 3 && !strings.Contains(lastHTML, "count:11"); i++ {
+		lastHTML = readTestWSMessage(t, br).HTML
+	}
+	if !strings.Contains(lastHTML, "count:11") {
+		t.Fatalf("expected count:11 after the handler and the background update, got %s", lastHTML)
+	}
+}
+
+func TestWebSocketUpdateAfterDisconnectReturnsFalse(t *testing.T) {
+	ctxCh := make(chan *goxrt.Context, 1)
+	app := New("Test", func(ctx *goxrt.Context) goxrt.Component {
+		ctxCh <- ctx
+		return &counterTestComp{ctx: ctx, count: 1, label: "GoX"}
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sessCtx := <-ctxCh
+	_ = readTestWSMessage(t, br)
+
+	// Hold the session worker inside one update, then queue more behind it.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseWorker := func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}
+	defer releaseWorker()
+	if !sessCtx.Update(func() { close(started); <-release }) {
+		t.Fatal("Update on a live session returned false")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session worker did not run the queued update")
+	}
+	var lateRuns atomic.Int32
+	for i := 0; i < wsEventQueueSize+1; i++ {
+		if !sessCtx.Update(func() { lateRuns.Add(1) }) {
+			t.Fatalf("Update %d on a live session returned false", i)
+		}
+	}
+
+	_ = conn.Close()
+	select {
+	case <-sessCtx.ReqCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReqCtx was not cancelled after the tab disconnected")
+	}
+
+	closed := make(chan bool, 1)
+	go func() {
+		closed <- sessCtx.Update(func() { lateRuns.Add(1) })
+	}()
+	select {
+	case ok := <-closed:
+		if ok {
+			t.Fatal("Update returned true after the session closed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Update blocked after the session closed")
+	}
+
+	// Let the worker leave the held update: the callbacks still queued behind it
+	// are dropped because the session has ended.
+	releaseWorker()
+	time.Sleep(100 * time.Millisecond)
+	if got := lateRuns.Load(); got != 0 {
+		t.Fatalf("%d update callbacks ran after the session closed, want 0", got)
+	}
+}
+
+func TestWSSessionUpdateQueueLimitAndCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess := &wsSession{ctx: ctx, rtCtx: goxrt.NewContext(), updNotify: make(chan struct{}, 1)}
+	var dirty int
+	sess.rtCtx.OnDirty = func() { dirty++ }
+
+	runs := 0
+	for i := 0; i < wsUpdateQueueLimit; i++ {
+		if !sess.queueUpdate(func() { runs++ }) {
+			t.Fatalf("queueUpdate %d below the limit returned false", i)
+		}
+	}
+	if sess.queueUpdate(func() { runs++ }) {
+		t.Fatal("queueUpdate over the limit returned true")
+	}
+	select {
+	case <-sess.updNotify:
+	default:
+		t.Fatal("queueUpdate did not wake the session worker")
+	}
+
+	sess.runPendingUpdates()
+	if runs != wsUpdateQueueLimit {
+		t.Fatalf("runPendingUpdates ran %d callbacks, want %d", runs, wsUpdateQueueLimit)
+	}
+	if dirty != 1 {
+		t.Fatalf("runPendingUpdates pushed %d renders, want 1", dirty)
+	}
+	if !sess.queueUpdate(func() { runs++ }) {
+		t.Fatal("queueUpdate returned false after the queue drained")
+	}
+
+	cancel()
+	sess.runPendingUpdates()
+	if runs != wsUpdateQueueLimit {
+		t.Fatalf("a queued callback ran after the session context was cancelled")
+	}
+	if sess.queueUpdate(func() { runs++ }) {
+		t.Fatal("queueUpdate returned true after the session context was cancelled")
+	}
+}
+
+// floodUpdateTestComp queues many ctx.Update callbacks from an event handler,
+// which runs on the session worker that also runs those callbacks.
+type floodUpdateTestComp struct {
+	ctx     *goxrt.Context
+	count   int
+	results chan []bool
+}
+
+func (c *floodUpdateTestComp) Render(w io.Writer) error {
+	c.ctx.RegisterHandler("flood", func(_ []any) {
+		results := make([]bool, 0, wsEventQueueSize+2)
+		for i := 0; i < wsEventQueueSize+1; i++ {
+			results = append(results, c.ctx.Update(func() { c.count++ }))
+		}
+		// An Update issued from inside another Update's fn must not block either.
+		results = append(results, c.ctx.Update(func() {
+			c.ctx.Update(func() { c.count++ })
+		}))
+		c.results <- results
+	})
+	_, err := fmt.Fprintf(w, `<div><span>count:%d</span><button data-gox-on-click="flood">flood</button></div>`, c.count)
+	return err
+}
+
+func TestWebSocketUpdateFromSessionWorkerDoesNotBlock(t *testing.T) {
+	compCh := make(chan *floodUpdateTestComp, 1)
+	app := New("Test", func(ctx *goxrt.Context) goxrt.Component {
+		c := &floodUpdateTestComp{ctx: ctx, results: make(chan []bool, 1)}
+		compCh <- c
+		return c
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	comp := <-compCh
+	_ = readTestWSMessage(t, br)
+
+	sendTestWSMessage(t, conn, clientMessage{Type: "event", ID: "flood"})
+	var results []bool
+	select {
+	case results = <-comp.results:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("event handler calling ctx.Update %d times on the session worker did not return", wsEventQueueSize+2)
+	}
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("Update %d from the session worker returned false", i)
+		}
+	}
+
+	want := fmt.Sprintf("count:%d", wsEventQueueSize+2)
+	var lastHTML string
+	for i := 0; i < 5 && !strings.Contains(lastHTML, want); i++ {
+		lastHTML = readTestWSMessage(t, br).HTML
+	}
+	if !strings.Contains(lastHTML, want) {
+		t.Fatalf("expected %s after all queued updates ran, got %s", want, lastHTML)
+	}
+}
+
+// ssrUpdateTestComp calls ctx.Update while rendering, standing in for a
+// background goroutine that finishes during server-side rendering.
+type ssrUpdateTestComp struct {
+	ctx *goxrt.Context
+	ran bool
+}
+
+func (c *ssrUpdateTestComp) Render(w io.Writer) error {
+	ok := c.ctx.Update(func() { c.ran = true })
+	_, err := fmt.Fprintf(w, `<p>update:%t ran:%t</p>`, ok, c.ran)
+	return err
+}
+
+func TestSSRRefusesUpdate(t *testing.T) {
+	app := New("Test", func(ctx *goxrt.Context) goxrt.Component {
+		return &ssrUpdateTestComp{ctx: ctx}
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(body), "<p>update:false ran:false</p>") {
+		t.Fatalf("SSR should refuse ctx.Update without running fn, got: %s", body)
 	}
 }
 

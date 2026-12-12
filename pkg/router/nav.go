@@ -74,14 +74,23 @@ func (n *Nav) QueryValues() url.Values {
 // IsActive returns true when the current path matches target.
 // Root "/" only matches "/" exactly; other targets match exact path or subpaths (`target + "/..."`).
 func (n *Nav) IsActive(target string) bool {
-	targetPath, _, _ := strings.Cut(target, "?")
-	targetPath, _, _ = strings.Cut(targetPath, "#")
-	normTarget := normalizePath(targetPath)
+	normTarget := targetPath(target)
 	cur := n.Path()
 	if normTarget == "/" {
 		return cur == "/"
 	}
 	return cur == normTarget || strings.HasPrefix(cur, normTarget+"/")
+}
+
+// IsExact returns true only when the current path equals target, never for subpaths.
+func (n *Nav) IsExact(target string) bool {
+	return n.Path() == targetPath(target)
+}
+
+func targetPath(target string) string {
+	p, _, _ := strings.Cut(target, "?")
+	p, _, _ = strings.Cut(p, "#")
+	return normalizePath(p)
 }
 
 // SetTitle updates the browser/SSR document title for the current render pass.
@@ -91,3 +100,39 @@ func (n *Nav) SetTitle(title string) {
 	}
 	n.ctx.SetTitle(title)
 }
+
+// SetMeta sets (or replaces) a <meta name="..."> tag for the current route.
+func (n *Nav) SetMeta(name, content string) {
+	if n == nil || n.ctx == nil {
+		return
+	}
+	n.ctx.SetMeta(name, content)
+}
+
+// SetProperty sets (or replaces) a <meta property="..."> tag such as "og:title".
+func (n *Nav) SetProperty(property, content string) {
+	if n == nil || n.ctx == nil {
+		return
+	}
+	n.ctx.SetProperty(property, content)
+}
+
+// SetCanonical sets (or replaces) the <link rel="canonical"> tag for the current route.
+func (n *Nav) SetCanonical(href string) {
+	if n == nil || n.ctx == nil {
+		return
+	}
+	n.ctx.SetCanonical(href)
+}
+
+// SetHeadHTML appends raw <head> elements for the current route. Matching tags
+// from `_app.gox` (same meta name/property or link rel) are replaced.
+func (n *Nav) SetHeadHTML(fragment string) {
+	if n == nil || n.ctx == nil {
+		return
+	}
+	n.ctx.SetHeadHTML(fragment)
+}
+
+// SetHead is an alias for SetHeadHTML.
+func (n *Nav) SetHead(fragment string) { n.SetHeadHTML(fragment) }

@@ -121,6 +121,7 @@ from "css" use { "reset.css", "theme.css" }
   - **Buffered (`bind={input}`)**: default for standard forms. Syncs field values on `click` or `submit` with zero WebSocket traffic while typing.
   - **Live debounced (`bind:live={search}` / `bind:live:300={search}`)**: syncs automatically after typing pauses (default `150ms` debounce, or custom milliseconds), and syncs immediately on `change` for `<select>` and `bool` checkboxes (`<input type="checkbox" bind:live={onlyOpen} />`). Focused inputs preserve unsent edits and cursor position across in-flight server patches (`seq`/`ack` + `activeElement` guard).
   - **Value types**: `string` state binds the raw field value and `bool` state binds a checkbox's `checked`. `int`, `int64` and `float64` state (an explicit type such as `state total int64 = 0`, or an untyped literal such as `state qty = 1` / `state volume = 0.5`) is parsed with `strconv.Atoi` / `strconv.ParseInt` / `strconv.ParseFloat`. Input that does not parse, such as an empty field, a lone `-`, `2.5` for an `int`, or `NaN` / `Inf` for a `float64`, is ignored and the state keeps its last valid value.
+  - **Only rendered inputs accept values**: like event handlers, a binding is registered when its input renders. A bound input left out of the latest render, such as one inside a false `@go(if ...)` branch, ignores values sent for it until it renders again. On a reconnect, recovered values are applied in rounds, so a recovered checkbox that reveals another bound input also restores that input.
   ```html
   <input bind:live={search} placeholder="Search..." />
   <input type="checkbox" bind:live={onlyOpen} />
@@ -136,6 +137,34 @@ from "css" use { "reset.css", "theme.css" }
   <button type="button" onClick={@js(document.body.classList.toggle("dark"))}>Toggle Theme</button>
   ```
   Runs directly in the browser with zero WebSocket round-trip (`onClick`, `onInput`, `onChange`, etc. are all supported with `@js(...)`).
+- **Background work and async loading (`ctx.Update`)**:
+  Event handlers run one at a time on each tab's session worker, so they change `state` directly. A goroutine you start yourself, for a slow database or API call, a timer or a stream, must not touch `state` directly; it hands the change to `ctx.Update(func())`, which runs the function on the session worker and pushes one patch afterwards:
+  ```go
+  export component Report() {
+      state status = "loading"
+      state count = 0
+
+      load := func() {
+          rows, err := services.LoadRows(ctx.ReqCtx)
+          ctx.Update(func() {
+              if err != nil {
+                  status = "failed: " + err.Error()
+                  return
+              }
+              count = len(rows)
+              status = "ready"
+          })
+      }
+      go load()
+
+      return (
+          <p>{status} ({count} rows)</p>
+      )
+  }
+  ```
+  `ctx.Update` never blocks, so it can also be called from an event handler, from inside another update or while rendering. It returns `false`, without running the function, once the tab has disconnected and `ctx.ReqCtx` is cancelled, or when 1024 updates are already waiting for the session worker; a long-running goroutine (for example a ticker loop) should stop when `ctx.ReqCtx.Done()` closes. Queued updates run in the order they were queued, but there is no ordering between them and browser events, so an event can be handled before an update queued earlier. The function runs on the session worker like an event handler, so a panic in it is handled like a panic in an event handler, and it runs while the session holds its render lock: do slow work, such as I/O or `@js` evaluation, before calling `ctx.Update` and only apply the result inside it. During server-side rendering it also returns `false`: the page is rendered once, and the WebSocket session mounts the component again, which starts the goroutine again. In component tests (`MountTestComponent`) the function runs immediately on the calling goroutine; call `Render` to see the result.
+
+- **Escaping and attributes**: `{expr}` is always HTML-escaped. To render markup you produced and trust, such as Markdown rendered in Go, return `runtime.HTML` (from `github.com/newoxanamerym/GoVex/pkg/runtime`). Never wrap user input in it. Boolean attributes such as `disabled={busy}` are left out when the value is false.
 
 ---
 

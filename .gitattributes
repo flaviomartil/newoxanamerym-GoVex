@@ -1,1 +1,4 @@
+# Tests compare client.js text, so keep LF on Windows checkouts too.
+*.js text eol=lf
+# Normalize all text files to LF in every checkout.
 * text=auto eol=lf

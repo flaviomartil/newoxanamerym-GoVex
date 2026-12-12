@@ -56,6 +56,34 @@ func gzipBytes(data []byte) []byte {
 
 var gzipWriterPool = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
 
+// maxPooledRenderBufferSize caps the capacity of buffers kept in
+// renderBufferPool. A buffer that grew past it while rendering an unusually
+// large page is left to the garbage collector instead of pinning that memory
+// for later, smaller renders (the same trade-off fmt makes for its printers).
+const maxPooledRenderBufferSize = 64 << 10
+
+// renderBufferPool holds the buffers that SSR and WebSocket patch renders
+// write component HTML into.
+var renderBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+// getRenderBuffer returns an empty buffer from renderBufferPool.
+func getRenderBuffer() *bytes.Buffer {
+	buf := renderBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+// putRenderBuffer resets buf and returns it to renderBufferPool unless it has
+// grown past maxPooledRenderBufferSize. The caller must not use buf, or any
+// slice obtained from buf.Bytes(), afterwards.
+func putRenderBuffer(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > maxPooledRenderBufferSize {
+		return
+	}
+	buf.Reset()
+	renderBufferPool.Put(buf)
+}
+
 // acceptsGzip reports whether the request's Accept-Encoding allows a gzip response.
 // An explicit gzip (or x-gzip) entry wins over "*"; a q-value of 0 or an
 // unparsable q-value refuses the coding.
@@ -95,24 +123,28 @@ type ComponentFactory func(ctx *goxrt.Context) goxrt.Component
 
 // App serves a GoX application over HTTP (SSR) + WebSocket (live updates & @js bridge).
 type App struct {
-	Title          string
-	TitleTemplate  string
-	Lang           string
-	HeadHTML       string
-	Styles         string
-	StaticDir      string
-	StaticFS       fs.FS
-	Factory        ComponentFactory
-	Router         *goxrouter.Tree
-	DevMode        bool
-	Transitions    string                     // Page transition mode on SPA route changes: "none" (default), "fade", or "slide"
-	CheckOrigin    func(r *http.Request) bool // Optional WebSocket Origin validator (defaults to strict same-origin)
-	MaxSessions    int                        // Maximum concurrent WebSocket sessions (<= 0 means unlimited)
-	CSP            string                     // Optional Content-Security-Policy response header
-	activeSessions atomic.Int64
-	mux            *http.ServeMux
-	middlewares    []func(http.Handler) http.Handler
-	handler        http.Handler
+	Title           string
+	TitleTemplate   string
+	Lang            string
+	HeadHTML        string
+	Styles          string
+	StaticDir       string
+	StaticFS        fs.FS
+	Factory         ComponentFactory
+	Router          *goxrouter.Tree
+	DevMode         bool
+	Transitions     string                     // Page transition mode on SPA route changes: "none" (default), "fade", or "slide"
+	CheckOrigin     func(r *http.Request) bool // Optional WebSocket Origin validator (defaults to strict same-origin)
+	AllowedOrigins  []string                   // Optional WebSocket Origin allowlist; when set, only these origins may upgrade
+	MaxEventRate    int                        // Max incoming WebSocket messages per second per connection (<= 0 disables rate limiting)
+	EventBurst      int                        // Burst allowance for MaxEventRate (defaults to MaxEventRate when unset)
+	MaxMessageBytes int                        // Max incoming WebSocket message size in bytes (<= 0 uses the 256 KiB default)
+	MaxSessions     int                        // Maximum concurrent WebSocket sessions (<= 0 means unlimited)
+	CSP             string                     // Optional Content-Security-Policy response header
+	activeSessions  atomic.Int64
+	mux             *http.ServeMux
+	middlewares     []func(http.Handler) http.Handler
+	handler         http.Handler
 
 	shuttingDown atomic.Bool
 	shutdownMu   sync.Mutex
@@ -127,6 +159,8 @@ type App struct {
 
 const (
 	defaultMaxSessions    = 4096
+	defaultEventRate      = 500
+	defaultEventBurst     = 1000
 	defaultBaseCSS        = "html,body{margin:0;padding:0}.gox-visually-hidden{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}"
 	fadeViewTransitionCSS = `::view-transition-old(root){animation:gox-vt-fade-out 150ms cubic-bezier(.4,0,1,1) both}
 ::view-transition-new(root){animation:gox-vt-fade-in 210ms cubic-bezier(.22,1,.36,1) both}
@@ -165,12 +199,14 @@ func viewTransitionCSS(mode string) string {
 // New creates a new GoX HTTP/WebSocket server for the given root component factory.
 func New(title string, factory ComponentFactory) *App {
 	app := &App{
-		Title:       title,
-		Lang:        "en",
-		Factory:     factory,
-		DevMode:     os.Getenv("GOX_DEV") == "1",
-		MaxSessions: defaultMaxSessions,
-		mux:         http.NewServeMux(),
+		Title:        title,
+		Lang:         "en",
+		Factory:      factory,
+		DevMode:      os.Getenv("GOX_DEV") == "1",
+		MaxEventRate: defaultEventRate,
+		EventBurst:   defaultEventBurst,
+		MaxSessions:  defaultMaxSessions,
+		mux:          http.NewServeMux(),
 	}
 	app.initRoutes()
 	app.rebuildHandler()
@@ -180,12 +216,14 @@ func New(title string, factory ComponentFactory) *App {
 // NewWithRouter creates a new GoX HTTP/WebSocket server backed by a radix-tree router.
 func NewWithRouter(title string, tree *goxrouter.Tree) *App {
 	app := &App{
-		Title:       title,
-		Lang:        "en",
-		Router:      tree,
-		DevMode:     os.Getenv("GOX_DEV") == "1",
-		MaxSessions: defaultMaxSessions,
-		mux:         http.NewServeMux(),
+		Title:        title,
+		Lang:         "en",
+		Router:       tree,
+		DevMode:      os.Getenv("GOX_DEV") == "1",
+		MaxEventRate: defaultEventRate,
+		EventBurst:   defaultEventBurst,
+		MaxSessions:  defaultMaxSessions,
+		mux:          http.NewServeMux(),
 	}
 	app.initRoutes()
 	app.rebuildHandler()
@@ -242,6 +280,52 @@ func (a *App) docLang() string {
 		return "en"
 	}
 	return a.Lang
+}
+
+const goxHeadMarker = "<!--gox-head-->"
+
+// mergeHeadHTML appends page-level metadata to the shared app head, replacing
+// any base tag with the same identity (meta name/property, link rel, title).
+func mergeHeadHTML(base string, pageTags []goxrt.HeadTag) string {
+	baseTags := goxrt.ParseHeadTags(base)
+	overridden := make(map[string]bool, len(pageTags))
+	for _, tag := range pageTags {
+		if tag.Key != "" {
+			overridden[tag.Key] = true
+		}
+	}
+	parts := make([]string, 0, len(baseTags)+len(pageTags))
+	for _, tag := range baseTags {
+		if tag.Key != "" && overridden[tag.Key] {
+			continue
+		}
+		parts = append(parts, tag.HTML)
+	}
+	for _, tag := range pageTags {
+		if strings.TrimSpace(tag.HTML) != "" {
+			parts = append(parts, tag.HTML)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// renderManagedHead emits head tags with markers so client.js can replace only
+// the managed metadata on SPA navigation without disturbing scripts or styles.
+func renderManagedHead(headHTML string) string {
+	tags := goxrt.ParseHeadTags(headHTML)
+	if len(tags) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, tag := range tags {
+		if strings.TrimSpace(tag.HTML) == "" {
+			continue
+		}
+		b.WriteString(goxHeadMarker)
+		b.WriteString(tag.HTML)
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -593,6 +677,9 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 	ctx := goxrt.NewContext()
 	ctx.ReqCtx = r.Context()
+	// SSR renders once: refuse background ctx.Update calls so they cannot race this
+	// render. The WebSocket session mounts its own component instance afterwards.
+	ctx.OnUpdate = func(func()) bool { return false }
 	ctx.SetLocation(r.URL.Path, r.URL.RawQuery)
 
 	var comp goxrt.Component
@@ -621,8 +708,12 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx.BeginRender()
-	var body bytes.Buffer
-	err := comp.Render(&body)
+	body := getRenderBuffer()
+	// Registered before the gzip writer's deferred Close, so body goes back to
+	// the pool only after the page (which formats body.Bytes() synchronously)
+	// has been written and flushed.
+	defer putRenderBuffer(body)
+	err := comp.Render(body)
 	ctx.EndRender()
 	if err != nil {
 		http.Error(w, "render error: "+err.Error(), http.StatusInternalServerError)
@@ -662,9 +753,10 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// SSR markup lets CSS such as an offline banner key off it before any JS runs.
 	rootAttr += ` data-gox-state="connecting"`
 
+	pageHead := mergeHeadHTML(a.HeadHTML, ctx.CurrentHeadTags())
 	extraHead := ""
-	if strings.TrimSpace(a.HeadHTML) != "" {
-		extraHead = "\n  " + strings.TrimSpace(a.HeadHTML)
+	if strings.TrimSpace(pageHead) != "" {
+		extraHead = "\n  " + renderManagedHead(pageHead)
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -697,7 +789,7 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
   <div id="gox-route-live-region" class="gox-visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="/_gox/client.js"></script>
 </body>
-</html>`, html.EscapeString(a.docLang()), html.EscapeString(docTitle), extraHead, escapeStyleContent(css), escapeStyleContent(dynCSS), rootAttr, body.String())
+</html>`, html.EscapeString(a.docLang()), html.EscapeString(docTitle), extraHead, escapeStyleContent(css), escapeStyleContent(dynCSS), rootAttr, body.Bytes())
 }
 
 // Wire protocol messages
@@ -719,6 +811,7 @@ type serverMessage struct {
 	HTML    string         `json:"html,omitempty"`
 	CSS     *string        `json:"css,omitempty"`
 	Title   string         `json:"title,omitempty"`
+	Head    *string        `json:"head,omitempty"`
 	URL     string         `json:"url,omitempty"`
 	Replace bool           `json:"replace,omitempty"`
 	Nav     bool           `json:"nav,omitempty"`
@@ -741,10 +834,12 @@ type wsSession struct {
 	comp             goxrt.Component
 	events           chan clientMessage
 	bindNotify       chan struct{}
+	updNotify        chan struct{} // Wakes the session worker when ctx.Update callbacks are queued
 	renderMu         sync.Mutex
 	lastHTML         string
 	lastCSS          string
 	lastTitle        string
+	lastHead         string
 	lastPath         string
 	navMu            sync.Mutex
 	pendingURL       string
@@ -753,6 +848,8 @@ type wsSession struct {
 	bindMu           sync.Mutex
 	pendingBinds     map[string]string
 	pendingBindSeq   uint64
+	updateMu         sync.Mutex
+	pendingUpdates   []func() // ctx.Update callbacks waiting for the session worker, in queue order
 	workerAppliedSeq uint64
 	evalSeq          atomic.Uint64
 	pendingMu        sync.Mutex
@@ -761,17 +858,35 @@ type wsSession struct {
 }
 
 const (
-	wsPingInterval   = 25 * time.Second
-	wsReadTimeout    = 60 * time.Second
-	wsEventQueueSize = 64
+	wsPingInterval      = 25 * time.Second
+	wsReadTimeout       = 60 * time.Second
+	wsCloseDrainTimeout = 250 * time.Millisecond
+	wsEventQueueSize    = 64
+
+	// wsUpdateQueueLimit caps the ctx.Update callbacks waiting for one session's
+	// worker; Update returns false instead of queueing more.
+	wsUpdateQueueLimit = 1024
 )
 
-func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
-	check := a.CheckOrigin
-	if check == nil {
-		check = checkSameOrigin
+// wsOriginAllowed enforces, in order, an explicit CheckOrigin hook, the
+// AllowedOrigins allowlist, and finally strict same-origin validation.
+func (a *App) wsOriginAllowed(r *http.Request) bool {
+	if a.CheckOrigin != nil {
+		if !a.CheckOrigin(r) {
+			return false
+		}
+		if len(a.AllowedOrigins) == 0 {
+			return true
+		}
 	}
-	if !check(r) {
+	if len(a.AllowedOrigins) > 0 {
+		return originAllowed(r.Header.Get("Origin"), a.AllowedOrigins)
+	}
+	return checkSameOrigin(r)
+}
+
+func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
+	if !a.wsOriginAllowed(r) {
 		http.Error(w, "websocket origin not allowed", http.StatusForbidden)
 		return
 	}
@@ -797,6 +912,7 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	ws.SetLimits(a.MaxMessageBytes, a.MaxEventRate, a.EventBurst)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	sess := &wsSession{
@@ -807,11 +923,13 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 		rtCtx:      goxrt.NewContext(),
 		events:     make(chan clientMessage, wsEventQueueSize),
 		bindNotify: make(chan struct{}, 1),
+		updNotify:  make(chan struct{}, 1),
 		pending:    make(map[string]chan jsEvalResult),
 		done:       make(chan struct{}),
 	}
 	sess.rtCtx.ReqCtx = ctx
 	sess.rtCtx.Bridge = sess
+	sess.rtCtx.OnUpdate = sess.queueUpdate
 
 	if !a.registerWSSession(sess) {
 		a.activeSessions.Add(-1)
@@ -840,6 +958,7 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	defer func() {
 		cancel()
+		ws.drainBeforeClose(wsCloseDrainTimeout)
 		_ = ws.Close()
 		sess.failAllPending(errors.New("websocket disconnected"))
 		a.unregisterWSSession(sess)
@@ -857,6 +976,8 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 				sess.handleEvent(ev)
 			case <-sess.bindNotify:
 				sess.flushPendingBinds()
+			case <-sess.updNotify:
+				sess.runPendingUpdates()
 			}
 		}
 	}()
@@ -919,6 +1040,53 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 			sess.resolvePending(msg.ID, msg.Value, msg.Error)
 		}
 	}
+}
+
+// queueUpdate hands a ctx.Update callback to the session worker without blocking,
+// so it is safe to call from the worker itself (an event handler, another update's
+// fn) and during a render. It reports false, without queueing fn, once the session
+// context is cancelled or wsUpdateQueueLimit callbacks are already waiting.
+func (s *wsSession) queueUpdate(fn func()) bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
+	s.updateMu.Lock()
+	if len(s.pendingUpdates) >= wsUpdateQueueLimit {
+		s.updateMu.Unlock()
+		return false
+	}
+	s.pendingUpdates = append(s.pendingUpdates, fn)
+	s.updateMu.Unlock()
+
+	select {
+	case s.updNotify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// runPendingUpdates runs the queued ctx.Update callbacks on the session worker, in
+// queue order, and pushes one patch afterwards. The callbacks run under renderMu,
+// like input binders, so they cannot overlap a render; MarkDirty calls inside them
+// are batched until renderMu is released. Callbacks queued while these run are
+// picked up on the worker's next pass.
+func (s *wsSession) runPendingUpdates() {
+	s.updateMu.Lock()
+	fns := s.pendingUpdates
+	s.pendingUpdates = nil
+	s.updateMu.Unlock()
+
+	if len(fns) == 0 || s.ctx.Err() != nil {
+		return
+	}
+	s.rtCtx.Batch(func() {
+		s.renderMu.Lock()
+		defer s.renderMu.Unlock()
+		for _, fn := range fns {
+			fn()
+		}
+		s.rtCtx.MarkDirty()
+	})
 }
 
 func (s *wsSession) recordAck(seq uint64) {
@@ -1005,9 +1173,7 @@ func (s *wsSession) handleEvent(msg clientMessage) {
 	}
 
 	s.renderMu.Lock()
-	for k, v := range msg.Binds {
-		s.rtCtx.SetBind(k, v)
-	}
+	unapplied := s.applyBinds(msg.Binds)
 	s.renderMu.Unlock()
 
 	if msg.Seq > s.workerAppliedSeq {
@@ -1016,6 +1182,18 @@ func (s *wsSession) handleEvent(msg clientMessage) {
 	s.recordAck(msg.Seq)
 
 	if msg.Type == "recover" {
+		// Only inputs rendered in the latest pass accept binds. A recovered value can reveal another bound
+		// input (e.g. a checkbox gating a field), so re-render and retry until no further bind applies.
+		for len(unapplied) > 0 {
+			s.primeRender()
+			s.renderMu.Lock()
+			next := s.applyBinds(unapplied)
+			s.renderMu.Unlock()
+			if len(next) == len(unapplied) {
+				break
+			}
+			unapplied = next
+		}
 		s.pushPatch()
 		return
 	}
@@ -1024,6 +1202,21 @@ func (s *wsSession) handleEvent(msg clientMessage) {
 		args = []any{msg.Value}
 	}
 	s.rtCtx.Dispatch(msg.ID, args)
+}
+
+// applyBinds sets each bound field whose input was rendered in the latest pass and returns the binds
+// that were rejected. Callers must hold renderMu.
+func (s *wsSession) applyBinds(binds map[string]string) map[string]string {
+	var rejected map[string]string
+	for k, v := range binds {
+		if !s.rtCtx.SetBind(k, v) {
+			if rejected == nil {
+				rejected = make(map[string]string)
+			}
+			rejected[k] = v
+		}
+	}
+	return rejected
 }
 
 func (s *wsSession) setPendingNavigate(target string, replace bool) {
@@ -1047,6 +1240,7 @@ func splitWSPath(raw string) (string, string) {
 	if raw == "" {
 		return "/", ""
 	}
+	raw, _, _ = strings.Cut(raw, "#")
 	pathPart, queryPart, hasQ := strings.Cut(raw, "?")
 	if pathPart == "" {
 		pathPart = "/"
@@ -1076,8 +1270,9 @@ func (s *wsSession) pushPatch() {
 	defer s.renderMu.Unlock()
 
 	s.rtCtx.BeginRender()
-	var buf bytes.Buffer
-	err := s.comp.Render(&buf)
+	buf := getRenderBuffer()
+	defer putRenderBuffer(buf) // nextHTML below is a copy; sendJSON writes synchronously.
+	err := s.comp.Render(buf)
 	s.rtCtx.EndRender()
 	if err != nil {
 		log.Printf("gox render error: %v", err)
@@ -1087,12 +1282,13 @@ func (s *wsSession) pushPatch() {
 	nextHTML := buf.String()
 	nextCSS := s.rtCtx.CollectedCSS()
 	nextTitle := s.app.formatTitle(s.rtCtx.CurrentTitle())
+	nextHead := mergeHeadHTML(s.app.HeadHTML, s.rtCtx.CurrentHeadTags())
 	navURL, navReplace := s.popPendingNavigate()
 	curPath := s.rtCtx.CurrentPath()
 	isNav := s.lastPath != "" && (curPath != s.lastPath || navURL != "")
 	s.lastPath = curPath
 
-	if nextHTML == s.lastHTML && nextCSS == s.lastCSS && nextTitle == s.lastTitle && navURL == "" {
+	if nextHTML == s.lastHTML && nextCSS == s.lastCSS && nextTitle == s.lastTitle && nextHead == s.lastHead && navURL == "" {
 		return
 	}
 	s.lastHTML = nextHTML
@@ -1112,6 +1308,10 @@ func (s *wsSession) pushPatch() {
 		if nextTitle != "" {
 			msg.Title = nextTitle
 		}
+	}
+	if nextHead != s.lastHead {
+		s.lastHead = nextHead
+		msg.Head = &nextHead
 	}
 	if navURL != "" {
 		msg.URL = navURL
