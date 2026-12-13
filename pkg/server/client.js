@@ -353,6 +353,12 @@
         } catch (err) {
           send({ type: "js_result", id: msg.id, error: String(err) });
         }
+      } else if (msg.type === "error") {
+        // A handler or render panicked server-side. The session stays alive, so
+        // surface the failure for apps without touching the page state.
+        const message = typeof msg.message === "string" && msg.message ? msg.message : "Something went wrong.";
+        root.setAttribute("data-gox-error", message);
+        window.dispatchEvent(new CustomEvent("gox:error", { detail: { message } }));
       }
     };
 

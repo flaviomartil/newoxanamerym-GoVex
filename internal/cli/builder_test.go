@@ -465,10 +465,19 @@ export component App() {
 		t.Fatalf("govex build failed: %v", err)
 	}
 
+	// Resolve symlinks (e.g. macOS $TMPDIR /var -> /private/var) before passing
+	// GOWORK/cmd.Dir to the go tool: it compares the physical cwd (getcwd)
+	// against the literal GOWORK path and fails with "directory prefix .
+	// does not contain modules listed in go.work" when they differ only by
+	// a symlink component.
+	resolvedDir := dir
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		resolvedDir = resolved
+	}
 	for _, args := range [][]string{{"vet", "./..."}, {"test", "-count=1", "./..."}} {
 		cmd := exec.Command("go", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GOWORK="+filepath.Join(dir, "go.work"))
+		cmd.Dir = resolvedDir
+		cmd.Env = append(os.Environ(), "GOWORK="+filepath.Join(resolvedDir, "go.work"))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("go %v failed: %v\n%s", args, err, out)
 		}
