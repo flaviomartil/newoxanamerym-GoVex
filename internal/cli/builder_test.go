@@ -403,6 +403,12 @@ export component App() { return <div>ok</div> }
 
 func TestNativeGovexStylesInGoAndGoxFiles(t *testing.T) {
 	dir := t.TempDir()
+	// On macOS TMPDIR lives under /var, a symlink to /private/var. The go
+	// command resolves the working directory physically, so GOWORK must be
+	// given as the resolved path or the go.work module prefix check fails.
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n\ngo 1.22\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
