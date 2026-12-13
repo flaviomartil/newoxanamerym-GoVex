@@ -48,6 +48,21 @@ func checkSameOrigin(r *http.Request) bool {
 	return strings.EqualFold(u.Host, r.Host)
 }
 
+// checkSameOrigin is checkSameOrigin for an App: behind a trusted reverse
+// proxy the public host arrives in X-Forwarded-Host, so the Origin host is
+// compared against the effective host instead of the backend Host.
+func (a *App) checkSameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, ok := parseWSOrigin(origin)
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(u.Host, a.effectiveHost(r))
+}
+
 // originAllowed reports whether origin matches one of the configured allowlist
 // entries. Both sides are compared as scheme + host, ignoring case and a
 // trailing slash, so "https://Example.com/" matches "https://example.com".
