@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"runtime/debug"
@@ -42,6 +43,7 @@ type serverMessage struct {
 	Nav     bool           `json:"nav,omitempty"`
 	Code    string         `json:"code,omitempty"`
 	Vars    map[string]any `json:"vars,omitempty"`
+	Message string         `json:"message,omitempty"`
 }
 
 type jsEvalResult struct {
@@ -304,15 +306,28 @@ func (s *wsSession) run(recovering bool) {
 
 // guard runs app code and reports whether it returned normally. A panic is logged
 // with its stack and goes no further: without this, one failing handler would end
-// the process and every other visitor's session with it.
+// the process and every other visitor's session with it. The tab that hit the panic
+// gets an error frame so the failure is not silent.
 func (s *wsSession) guard(what string, fn func()) (ok bool) {
 	defer func() {
 		if v := recover(); v != nil {
 			log.Printf("gox: panic in %s: %v\n%s", what, v, debug.Stack())
+			s.reportPanic(what, v)
 		}
 	}()
 	fn()
 	return true
+}
+
+// reportPanic tells the active tab that the action failed without ending the
+// session. Production users only see a generic message; dev mode names the panic so
+// it can be fixed. The stack trace stays in the server log either way.
+func (s *wsSession) reportPanic(what string, v any) {
+	message := "Something went wrong. Please try again."
+	if s.app.DevMode {
+		message = fmt.Sprintf("panic in %s: %v", what, v)
+	}
+	s.sendJSON(serverMessage{Type: "error", Message: message})
 }
 
 // queueUpdate hands a ctx.Update callback to the session worker without blocking,
