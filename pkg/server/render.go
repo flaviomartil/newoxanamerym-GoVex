@@ -79,7 +79,7 @@ func acceptsGzip(r *http.Request) bool {
 }
 
 const (
-	defaultBaseCSS        = "html,body{margin:0;padding:0}.gox-visually-hidden{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}"
+	defaultBaseCSS        = "html,body{margin:0;padding:0}.gox-visually-hidden{position:absolute!important;top:0!important;left:0!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);clip-path:inset(50%);white-space:nowrap;border:0;contain:strict}"
 	fadeViewTransitionCSS = `::view-transition-old(root){animation:gox-vt-fade-out 150ms cubic-bezier(.4,0,1,1) both}
 ::view-transition-new(root){animation:gox-vt-fade-in 210ms cubic-bezier(.22,1,.36,1) both}
 @keyframes gox-vt-fade-out{from{opacity:1}to{opacity:0}}
