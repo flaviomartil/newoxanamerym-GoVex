@@ -1260,6 +1260,229 @@ func TestSecurityHeadersAndStyleEscaping(t *testing.T) {
 	}
 }
 
+func TestSecurityHeadersDefaultsAndOverrides(t *testing.T) {
+	newApp := func() *App {
+		return New("Sec", func(ctx *goxrt.Context) goxrt.Component {
+			return &counterTestComp{ctx: ctx, count: 1, label: "Sec"}
+		})
+	}
+	serve := func(app *App, target string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", target, rec.Code)
+		}
+		return rec
+	}
+
+	// Safe defaults on a plain HTTP request: everything except HSTS, which is
+	// only sent over HTTPS.
+	rec := serve(newApp(), "http://example.com/")
+	for name, want := range map[string]string{
+		"X-Content-Type-Options":     "nosniff",
+		"Referrer-Policy":            "strict-origin-when-cross-origin",
+		"Permissions-Policy":         "camera=(), microphone=(), geolocation=(), payment=()",
+		"Cross-Origin-Opener-Policy": "same-origin",
+		"Content-Security-Policy":    "",
+		"Strict-Transport-Security":  "",
+	} {
+		if got := rec.Header().Get(name); got != want {
+			t.Errorf("HTTP %s = %q, want %q", name, got, want)
+		}
+	}
+
+	// Direct HTTPS requests also carry the default HSTS header.
+	recHTTPS := serve(newApp(), "https://example.com/")
+	if got := recHTTPS.Header().Get("Strict-Transport-Security"); got != "max-age=31536000; includeSubDomains" {
+		t.Errorf("HTTPS Strict-Transport-Security = %q, want default", got)
+	}
+
+	// Configured values win over the defaults, and empty disables a header.
+	custom := newApp()
+	custom.ReferrerPolicy = "no-referrer"
+	custom.PermissionsPolicy = "camera=(self)"
+	custom.CrossOriginOpenerPolicy = "same-origin-allow-popups"
+	custom.HSTS = "max-age=60"
+	custom.XContentTypeOptions = ""
+	recCustom := serve(custom, "https://example.com/")
+	for name, want := range map[string]string{
+		"X-Content-Type-Options":     "",
+		"Referrer-Policy":            "no-referrer",
+		"Permissions-Policy":         "camera=(self)",
+		"Cross-Origin-Opener-Policy": "same-origin-allow-popups",
+		"Strict-Transport-Security":  "max-age=60",
+	} {
+		if got := recCustom.Header().Get(name); got != want {
+			t.Errorf("custom %s = %q, want %q", name, got, want)
+		}
+	}
+
+	disabled := newApp()
+	disabled.ReferrerPolicy = ""
+	disabled.PermissionsPolicy = ""
+	disabled.CrossOriginOpenerPolicy = ""
+	disabled.HSTS = ""
+	disabled.XContentTypeOptions = ""
+	recDisabled := serve(disabled, "https://example.com/")
+	for _, name := range []string{
+		"X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy",
+		"Cross-Origin-Opener-Policy", "Strict-Transport-Security",
+	} {
+		if got := recDisabled.Header().Get(name); got != "" {
+			t.Errorf("disabled %s = %q, want empty", name, got)
+		}
+	}
+
+	// A header already set on the response is not overwritten.
+	app := newApp()
+	req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+	recPreset := httptest.NewRecorder()
+	recPreset.Header().Set("Permissions-Policy", "already-set")
+	app.applySecurityHeaders(recPreset, req)
+	if got := recPreset.Header().Get("Permissions-Policy"); got != "already-set" {
+		t.Errorf("preset Permissions-Policy overwritten: %q", got)
+	}
+}
+
+func TestSecurityHeadersTrustedProxyHSTS(t *testing.T) {
+	const defaultSTS = "max-age=31536000; includeSubDomains"
+	tests := []struct {
+		name       string
+		configure  func(*App)
+		proto      string
+		remoteAddr string
+		want       string
+	}{
+		{name: "forwarded proto ignored by default", proto: "https", want: ""},
+		{name: "TrustProxy honours forwarded https", configure: func(a *App) { a.TrustProxy = true }, proto: "https", want: defaultSTS},
+		{name: "TrustProxy honours upper case proto", configure: func(a *App) { a.TrustProxy = true }, proto: "HTTPS", want: defaultSTS},
+		{name: "TrustProxy uses first forwarded proto", configure: func(a *App) { a.TrustProxy = true }, proto: "https, http", want: defaultSTS},
+		{name: "TrustProxy ignores forwarded http", configure: func(a *App) { a.TrustProxy = true }, proto: "http", want: ""},
+		{name: "TrustProxy ignores invalid proto", configure: func(a *App) { a.TrustProxy = true }, proto: "ftp", want: ""},
+		{name: "TrustedProxies CIDR match", configure: func(a *App) { a.TrustedProxies = []string{"10.0.0.0/8"} }, proto: "https", remoteAddr: "10.1.2.3:1234", want: defaultSTS},
+		{name: "TrustedProxies CIDR mismatch", configure: func(a *App) { a.TrustedProxies = []string{"10.0.0.0/8"} }, proto: "https", remoteAddr: "203.0.113.9:1234", want: ""},
+		{name: "TrustedProxies exact IP match", configure: func(a *App) { a.TrustedProxies = []string{"10.1.2.3"} }, proto: "https", remoteAddr: "10.1.2.3:1234", want: defaultSTS},
+		{name: "TrustedProxies wildcard", configure: func(a *App) { a.TrustedProxies = []string{"*"} }, proto: "https", remoteAddr: "203.0.113.9:1234", want: defaultSTS},
+		{name: "custom HSTS behind proxy", configure: func(a *App) { a.TrustProxy = true; a.HSTS = "max-age=60" }, proto: "https", want: "max-age=60"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := New("Sec", func(ctx *goxrt.Context) goxrt.Component {
+				return &counterTestComp{ctx: ctx, count: 1, label: "Sec"}
+			})
+			if tt.configure != nil {
+				tt.configure(app)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://internal.example/", nil)
+			if tt.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tt.proto)
+			}
+			if tt.remoteAddr != "" {
+				req.RemoteAddr = tt.remoteAddr
+			}
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			if got := rec.Header().Get("Strict-Transport-Security"); got != tt.want {
+				t.Errorf("Strict-Transport-Security = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWebSocketOriginBehindTrustedProxy(t *testing.T) {
+	request := func(origin, forwardedHost, forwardedProto, remoteAddr string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "http://internal.example:8080/_gox/ws", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if forwardedHost != "" {
+			req.Header.Set("X-Forwarded-Host", forwardedHost)
+		}
+		if forwardedProto != "" {
+			req.Header.Set("X-Forwarded-Proto", forwardedProto)
+		}
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
+		return req
+	}
+	tests := []struct {
+		name      string
+		configure func(*App)
+		req       *http.Request
+		want      bool
+	}{
+		{name: "direct same origin", req: request("http://internal.example:8080", "", "", ""), want: true},
+		{name: "direct cross origin", req: request("https://evil.example", "", "", ""), want: false},
+		{name: "forwarded host ignored by default", req: request("https://example.com", "example.com", "https", ""), want: false},
+		{name: "TrustProxy uses forwarded host", configure: func(a *App) { a.TrustProxy = true }, req: request("https://example.com", "example.com", "https", ""), want: true},
+		{name: "TrustProxy forwarded host mismatch", configure: func(a *App) { a.TrustProxy = true }, req: request("https://example.com", "other.example", "https", ""), want: false},
+		{name: "TrustProxy malformed forwarded host", configure: func(a *App) { a.TrustProxy = true }, req: request("https://example.com", "example.com/evil", "https", ""), want: false},
+		{name: "TrustedProxies CIDR match", configure: func(a *App) { a.TrustedProxies = []string{"10.0.0.0/8"} }, req: request("https://example.com", "example.com", "https", "10.1.2.3:1234"), want: true},
+		{name: "TrustedProxies CIDR mismatch", configure: func(a *App) { a.TrustedProxies = []string{"10.0.0.0/8"} }, req: request("https://example.com", "example.com", "https", "203.0.113.9:1234"), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := New("WS", func(ctx *goxrt.Context) goxrt.Component {
+				return &counterTestComp{ctx: ctx, count: 1, label: "WS"}
+			})
+			if tt.configure != nil {
+				tt.configure(app)
+			}
+			if got := app.wsOriginAllowed(tt.req); got != tt.want {
+				t.Errorf("wsOriginAllowed() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func rawWSUpgradeRequestWithForwarded(t *testing.T, tsURL, origin, forwardedHost, forwardedProto string) (net.Conn, string) {
+	t.Helper()
+	host := strings.TrimPrefix(tsURL, "http://")
+	conn, err := net.Dial("tcp", host)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	keyBytes := make([]byte, 16)
+	_, _ = rand.Read(keyBytes)
+	wsKey := base64.StdEncoding.EncodeToString(keyBytes)
+	fmt.Fprintf(conn, "GET /_gox/ws HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\nX-Forwarded-Host: %s\r\nX-Forwarded-Proto: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", host, origin, forwardedHost, forwardedProto, wsKey)
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		conn.Close()
+		t.Fatalf("read status: %v", err)
+	}
+	return conn, statusLine
+}
+
+func TestWebSocketUpgradeBehindTrustedProxy(t *testing.T) {
+	mkApp := func(trust bool) (*App, *httptest.Server) {
+		app := New("WS", func(ctx *goxrt.Context) goxrt.Component {
+			return &counterTestComp{ctx: ctx, count: 1, label: "WS"}
+		})
+		app.TrustProxy = trust
+		return app, httptest.NewServer(app)
+	}
+
+	app, ts := mkApp(true)
+	conn, status := rawWSUpgradeRequestWithForwarded(t, ts.URL, "https://example.com", "example.com", "https")
+	conn.Close()
+	ts.Close()
+	_ = app
+	if !strings.Contains(status, "101") {
+		t.Fatalf("trusted proxy WS status = %q, want 101", status)
+	}
+
+	_, ts2 := mkApp(false)
+	conn2, status2 := rawWSUpgradeRequestWithForwarded(t, ts2.URL, "https://example.com", "example.com", "https")
+	conn2.Close()
+	ts2.Close()
+	if !strings.Contains(status2, "403") {
+		t.Fatalf("untrusted forwarded WS status = %q, want 403", status2)
+	}
+}
+
 func TestWebSocketMaxSessionsLimit(t *testing.T) {
 	app := New("Test", func(ctx *goxrt.Context) goxrt.Component {
 		return &counterTestComp{ctx: ctx, count: 1, label: "Cap"}

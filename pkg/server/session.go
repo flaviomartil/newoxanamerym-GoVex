@@ -106,7 +106,9 @@ const (
 )
 
 // wsOriginAllowed enforces, in order, an explicit CheckOrigin hook, the
-// AllowedOrigins allowlist, and finally strict same-origin validation.
+// AllowedOrigins allowlist, and finally strict same-origin validation. The
+// same-origin check uses the effective host, so deployments behind a trusted
+// reverse proxy (TrustProxy/TrustedProxies) validate against X-Forwarded-Host.
 func (a *App) wsOriginAllowed(r *http.Request) bool {
 	if a.CheckOrigin != nil {
 		if !a.CheckOrigin(r) {
@@ -119,7 +121,7 @@ func (a *App) wsOriginAllowed(r *http.Request) bool {
 	if len(a.AllowedOrigins) > 0 {
 		return originAllowed(r.Header.Get("Origin"), a.AllowedOrigins)
 	}
-	return checkSameOrigin(r)
+	return a.checkSameOrigin(r)
 }
 
 func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
