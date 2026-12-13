@@ -403,6 +403,13 @@ export component App() { return <div>ok</div> }
 
 func TestNativeGovexStylesInGoAndGoxFiles(t *testing.T) {
 	dir := t.TempDir()
+	// Resolve symlinks (e.g. /var -> /private/var on macOS) so the explicit
+	// GOWORK path and the child `go` process's canonical cwd agree; otherwise
+	// `go vet ./...` fails with "directory prefix . does not contain modules
+	// listed in go.work".
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n\ngo 1.22\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
